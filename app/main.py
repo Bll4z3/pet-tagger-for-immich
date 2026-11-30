@@ -53,6 +53,15 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="Pet Tagger for Immich", version=__version__, lifespan=lifespan)
 app.include_router(router)
+
+
+@app.middleware("http")
+async def revalidate_static(request, call_next):
+    """Make browsers re-check UI files (cheap 304s via ETag) so an update never shows a stale UI."""
+    response = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
 

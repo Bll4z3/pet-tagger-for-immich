@@ -116,8 +116,8 @@ button, input { font: inherit; color: inherit; }
 .pet-text { min-width: 0; flex: 1; }
 .pet-name { color: #fff; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .pet-refs { color: var(--muted); font-size: 12px; }
-.pet-icons { display: none; gap: 2px; }
-.pet:hover .pet-icons { display: flex; }
+.pet-icons { display: flex; gap: 2px; opacity: 0; transition: opacity .12s; }
+.pet:hover .pet-icons, .pet:focus-within .pet-icons { opacity: 1; }
 .icon-btn {
   width: 26px; height: 26px; border-radius: 6px; border: 0; background: transparent;
   color: var(--muted); cursor: pointer; display: flex; align-items: center; justify-content: center; font-size: 14px;

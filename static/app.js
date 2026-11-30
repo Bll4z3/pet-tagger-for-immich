@@ -520,7 +520,7 @@ function modal({ title, body, buttons, wide }) {
   root.replaceChildren(backdrop);
   document.addEventListener("keydown", onKey);
   const first = backdrop.querySelector("input");
-  if (first) setTimeout(() => first.focus(), 30);
+  if (first) first.focus();
   return close;
 }
 
@@ -563,6 +563,8 @@ function renameModal(pet) {
     try {
       await api("PATCH", `/api/pets/${pet.id}`, { name: f.name.value.trim(), description: f.desc.value.trim() });
       await loadPets();
+      loadRefs();
+      updateActionBar();
     } catch (e) { toast(e.message, "error"); return false; }
   };
   const close = modal({ title: `Edit ${pet.name}`, body: f.body, buttons: [
