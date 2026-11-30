@@ -31,8 +31,15 @@ def load_preview(asset_id: str) -> Image.Image:
         if img is not None:
             _previews.move_to_end(asset_id)
             return img
-    data = client.thumbnail(asset_id, "preview")
-    img = Image.open(io.BytesIO(data))
+    if "@" in asset_id:  # a sampled video frame: "<asset_id>@<frame index>"
+        real, idx = asset_id.split("@", 1)
+        path = frame_path(real, int(idx))
+        if not path.exists():
+            raise FileNotFoundError(f"Frame {idx} of video {real} is not cached")
+        img = Image.open(path)
+    else:
+        data = client.thumbnail(asset_id, "preview")
+        img = Image.open(io.BytesIO(data))
     img.load()
     img = img.convert("RGB")
     with _previews_lock:
@@ -40,6 +47,14 @@ def load_preview(asset_id: str) -> Image.Image:
         while len(_previews) > _PREVIEW_CACHE_SIZE:
             _previews.popitem(last=False)
     return img
+
+
+def frame_path(asset_id: str, index: int):
+    return settings.frames_dir / asset_id / f"{index}.jpg"
+
+
+def frame_key(asset_id: str, frame: int | None) -> str:
+    return f"{asset_id}@{frame}" if frame is not None else asset_id
 
 
 def detect(asset_id: str) -> dict:

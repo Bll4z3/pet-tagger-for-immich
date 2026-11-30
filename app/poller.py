@@ -46,6 +46,9 @@ class Poller:
     def run_once(self) -> None:
         self.last_run = time.time()
         try:
+            from .audit import prune
+
+            prune()
             if get_classifier().empty:
                 self.last_result = "skipped: no refs yet"
                 return

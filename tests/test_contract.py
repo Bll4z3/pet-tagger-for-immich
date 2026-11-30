@@ -106,7 +106,13 @@ def coerce_query(value: str, schema: dict):
 # ---------------------------------------------------------------- fake Immich
 
 U = lambda: str(uuid.uuid4())  # noqa: E731
-ASSET_ID, PERSON_ID, TAG_ID, FACE_ID, USER_ID = U(), U(), U(), U(), U()
+ASSET_ID, PERSON_ID, TAG_ID, FACE_ID, USER_ID, ALBUM_ID = U(), U(), U(), U(), U(), U()
+
+
+def album(name="Chewbacca"):
+    return {"id": ALBUM_ID, "albumName": name, "albumThumbnailAssetId": None, "albumUsers": [], "assetCount": 1,
+            "createdAt": "x", "description": "", "hasSharedLink": False, "isActivityEnabled": True,
+            "shared": False, "updatedAt": "x"}
 
 
 def person(pid=PERSON_ID, name="Chewbacca"):
@@ -132,6 +138,9 @@ class FakeImmich:
     def __call__(self, request: httpx.Request) -> httpx.Response:
         assert request.url.path.startswith("/api/"), request.url.path
         path = request.url.path[len("/api"):]
+        if path == "/spec.json":  # the live spec document itself (Immich serves it at /api/spec.json)
+            self.seen.append("GET /spec.json")
+            return httpx.Response(200, json=self.spec)
         method = request.method.lower()
         m = match_path(self.spec, path)
         if not m:
@@ -204,6 +213,8 @@ class FakeImmich:
             return httpx.Response(200, json={"total": 3})
         if key == "GET /assets/{id}":
             return httpx.Response(200, json=asset(ASSET_ID))
+        if key in ("GET /assets/{id}/video/playback", "GET /assets/{id}/original"):
+            return httpx.Response(200, content=b"MP4 " * 3 + b"0" * 4096)
         if key in ("GET /assets/{id}/thumbnail", "GET /people/{id}/thumbnail"):
             return httpx.Response(200, content=b"\xff\xd8\xff fakejpeg", headers={"content-type": "image/jpeg"})
         if key == "GET /people":
@@ -222,6 +233,20 @@ class FakeImmich:
                                               "boundingBoxY2": 400, "person": person()}])
         if key == "POST /faces":
             return httpx.Response(201)
+        if key == "DELETE /faces/{id}":
+            return httpx.Response(204)
+        if key == "POST /albums":
+            return httpx.Response(201, json=album(body["albumName"]))
+        if key in ("GET /albums/{id}", "PATCH /albums/{id}"):
+            return httpx.Response(200, json=album())
+        if key == "DELETE /albums/{id}":
+            return httpx.Response(204)
+        if key == "PUT /albums/{id}/assets":
+            return httpx.Response(200, json=[{"id": i, "success": True} for i in body["ids"]])
+        if key == "DELETE /albums/{id}/assets":
+            return httpx.Response(200, json=[{"id": i, "success": True} for i in body["ids"]])
+        if key == "DELETE /tags/{id}/assets":
+            return httpx.Response(200, json=[{"id": i, "success": False, "error": "not_found"} for i in body["ids"]])
         if key == "PUT /tags":
             return httpx.Response(200, json=[{"id": TAG_ID, "name": "pets", "value": "pets",
                                               "createdAt": "x", "updatedAt": "x"}])
@@ -236,6 +261,8 @@ class FakeImmich:
 def test_endpoints_exist_with_documented_permissions(spec):
     problems = []
     for name, ep in ENDPOINTS.items():
+        if not ep.in_spec:
+            continue
         ops = spec["paths"].get(ep.path)
         if ops is None:
             problems.append(f"{name}: path {ep.path} not in spec")
@@ -260,7 +287,7 @@ def test_permissions_are_valid_enum_values(spec):
 
 @pytest.mark.parametrize("version", [(3, 4, 2), (3, 2, 0), (2, 5, 6), (1, 135, 3)],
                          ids=["v3.4.2-modern", "v3.2.0-modern", "v2.5.6-legacy", "v1.135.3-legacy"])
-def test_every_request_matches_spec(spec, version):
+def test_every_request_matches_spec(spec, version, tmp_path):
     fake = FakeImmich(spec, version)
     c = ImmichClient("http://immich-server:2283", "test-key", transport=httpx.MockTransport(fake), backoff=0)
     since = datetime(2025, 1, 1, tzinfo=timezone.utc)
@@ -291,10 +318,24 @@ def test_every_request_matches_spec(spec, version):
     c.create_face(asset_id=ASSET_ID, person_id=PERSON_ID, image_width=1440, image_height=1080,
                   x=100, y=120, width=400, height=380)
     assert c.ensure_tag("pets") == TAG_ID
-    c.tag_assets(TAG_ID, [ASSET_ID])
+    assert c.tag_assets(TAG_ID, [ASSET_ID]) == [ASSET_ID]
+    assert c.untag_assets(TAG_ID, [ASSET_ID]) == {ASSET_ID: None}  # not_found counts as success
+    assert c.find_face(ASSET_ID, PERSON_ID, [0.0, 0.0, 0.3, 0.4]) == FACE_ID
+    c.delete_face(FACE_ID)
+    assert c.create_album("Chewbacca", [ASSET_ID])["id"] == ALBUM_ID
+    assert c.get_album(ALBUM_ID)["assetCount"] == 1
+    c.update_album(ALBUM_ID, name="Chewie", thumbnail_asset_id=ASSET_ID)
+    assert len(c.album_asset_ids(ALBUM_ID)) == 3  # search with an album filter, all media types
+    assert len(c.person_asset_ids(PERSON_ID)) == 3
+    assert c.add_to_album(ALBUM_ID, [ASSET_ID]) == [ASSET_ID]
+    assert c.remove_from_album(ALBUM_ID, [ASSET_ID]) == {ASSET_ID: None}
+    c.delete_album(ALBUM_ID)
+    assert c.download_video(ASSET_ID, tmp_path / "v.mp4") == 4108
+    assert c.download("asset_original", tmp_path / "o.mp4", path_params={"id": ASSET_ID}) == 4108
+    assert c.verify_spec() == []  # client matches the server's own /api/spec.json
 
     assert not fake.errors, "Requests that don't match the Immich spec:\n" + "\n".join(fake.errors)
-    used = {f"{e.method} {e.path}" for e in ENDPOINTS.values()}
+    used = {f"{e.method} {e.path}" for e in ENDPOINTS.values() if e.in_spec}
     assert used <= set(fake.seen), f"endpoints not exercised: {used - set(fake.seen)}"
 
 
@@ -312,3 +353,34 @@ def test_modern_search_uses_filter_and_cursor(spec):
     assert sent[0]["filter"]["type"] == {"eq": "IMAGE"}
     assert "page" not in sent[0] and "createdAfter" not in sent[0]
     assert sent[1]["cursor"] == "c2"
+
+
+def test_verify_spec_reports_missing_and_changed_endpoints(spec):
+    import copy
+
+    changed = copy.deepcopy(spec)
+    del changed["paths"]["/faces"]["post"]
+    changed["paths"]["/people"]["get"]["x-immich-permission"] = "person.list"
+
+    def handler(req):
+        return httpx.Response(200, json=changed)
+
+    problems = ImmichClient("http://x", "k", transport=httpx.MockTransport(handler), backoff=0).verify_spec()
+    assert "POST /api/faces is missing on this Immich server (required)" in problems
+    assert any("GET /api/people needs permission 'person.list'" in p for p in problems)
+
+
+def test_video_download_falls_back_to_original_and_streams(tmp_path):
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path.endswith("/video/playback"):
+            return httpx.Response(500, json={"message": "transcode missing"})
+        return httpx.Response(200, content=b"x" * (3 << 20))
+
+    c = ImmichClient("http://x", "k", transport=httpx.MockTransport(handler), backoff=0, retries=0)
+    assert c.download_video("a1", tmp_path / "v") == 3 << 20
+    assert calls == ["/api/assets/a1/video/playback", "/api/assets/a1/original"]
+    with pytest.raises(Exception, match="larger than 1 MB"):
+        c.download("asset_original", tmp_path / "big", path_params={"id": "a1"}, max_bytes=1 << 20)

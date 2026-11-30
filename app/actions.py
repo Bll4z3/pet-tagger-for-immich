@@ -1,11 +1,15 @@
-"""Small operations shared by scans, suggestions and the API: tagging, adding refs."""
+"""Operations shared by scans, suggestions and the API: tagging, adding refs.
+
+Every change made in Immich (or to training data) is recorded in the audit log
+batch that is active on the current thread (see audit.Batch), so it can be undone.
+"""
 
 from __future__ import annotations
 
 import logging
 import threading
 
-from . import db, features
+from . import audit, db, features
 from .config import settings
 from .immich import ImmichError, ImmichNotFound, client, person_ids
 from .jobs import Job, UserError
@@ -28,6 +32,7 @@ def ensure_person(pet: dict) -> str:
     person = client.create_person(pet["name"])
     db.update_pet(pet["id"], person_id=person["id"])
     pet["person_id"] = person["id"]
+    audit.record_in_current("person_created", pet_id=pet["id"], obj=person["id"], pet_name=pet["name"])
     return person["id"]
 
 
@@ -45,21 +50,27 @@ def _ensure_person_thumbnail(person_id: str, asset_id: str) -> None:
         log.info("Couldn't set thumbnail for person %s: %s", person_id, e)
 
 
-def tag_box(pet: dict, asset_id: str, det: dict, box: list[float], score: float | None) -> None:
-    """Create an Immich face box over the animal and assign it to the pet's person."""
+def tag_box(pet: dict, asset_id: str, det: dict, box: list[float], score: float | None,
+            media: str = "image", **extra) -> None:
+    """Create an Immich face box over the animal, assign it to the pet's person, and record it."""
     person_id = ensure_person(pet)
     px = features.box_to_pixels(det, box)
-    client.create_face(asset_id=asset_id, person_id=person_id, **px)
+    face_id = client.create_face(asset_id=asset_id, person_id=person_id, **px)
     db.record_tag(asset_id, pet["id"], box, score)
+    audit.record_in_current("face_created", pet_id=pet["id"], asset_id=asset_id, obj=face_id, confidence=score,
+                            box=box, image_width=det["width"], image_height=det["height"],
+                            person_id=person_id, pet_name=pet["name"], media=media, **extra)
     _ensure_person_thumbnail(person_id, asset_id)
 
 
 def apply_review_tag(asset_ids: list[str]) -> None:
+    """Optional TAG_NAME tag; only assets that didn't already have it are recorded (and undone)."""
     if not settings.tag_name or not asset_ids:
         return
     try:
         tag_id = client.ensure_tag(settings.tag_name)
-        client.tag_assets(tag_id, sorted(set(asset_ids)))
+        for aid in client.tag_assets(tag_id, sorted(set(asset_ids))):
+            audit.record_in_current("tag_added", asset_id=aid, obj=tag_id, tag_name=settings.tag_name)
     except ImmichError as e:
         log.warning("Couldn't apply review tag %r: %s", settings.tag_name, e)
 
@@ -72,21 +83,38 @@ def _pick_box(det: dict, box: list[float] | None) -> list[float]:
     return [0.0, 0.0, 1.0, 1.0]
 
 
+def add_sample_recorded(pet_id: int | None, kind: str, asset_id: str, box: list[float],
+                        frame: int | None = None, pet_name: str | None = None) -> int | None:
+    key = f"{asset_id}@{frame}" if frame is not None else asset_id
+    emb = features.embed_boxes(key, [box])[0]
+    sid = db.add_sample(pet_id, kind, asset_id, box, emb, frame=frame)
+    if sid:
+        audit.record_in_current("ref_added" if kind == "ref" else "negative_added", pet_id=pet_id,
+                                asset_id=asset_id, obj=str(sid), box=box, frame=frame, pet_name=pet_name,
+                                per_pet=kind == "neg" and pet_id is not None)
+    return sid
+
+
 def add_samples(job: Job, pet_id: int | None, kind: str, items: list[dict]) -> dict:
-    """items: [{asset_id, box?}] → refs for pet_id (kind='ref') or negatives (kind='neg')."""
-    if kind == "ref" and not db.get_pet(pet_id):
+    """items: [{asset_id, box?, frame?}] → refs for pet_id (kind='ref') or global negatives (kind='neg')."""
+    pet = db.get_pet(pet_id) if pet_id else None
+    if kind == "ref" and not pet:
         raise UserError("That pet no longer exists.")
+    label = f"Added refs to {pet['name']}" if kind == "ref" else "Added to Not my pets"
     added = 0
     job.update(total=len(items), message="Adding…")
-    for i, it in enumerate(items):
-        job.check_cancel()
-        det = features.detect(it["asset_id"])
-        box = _pick_box(det, it.get("box"))
-        emb = features.embed_boxes(it["asset_id"], [box])[0]
-        if db.add_sample(pet_id if kind == "ref" else None, kind, it["asset_id"], box, emb):
-            added += 1
-        job.update(done=i + 1)
-    return {"added": added}
+    with audit.Batch("manual", label) as batch:
+        for i, it in enumerate(items):
+            job.check_cancel()
+            frame = it.get("frame")
+            box = it.get("box")
+            if not box:
+                box = _pick_box(features.detect(features.frame_key(it["asset_id"], frame)), None)
+            if add_sample_recorded(pet_id if kind == "ref" else None, kind, it["asset_id"], [float(v) for v in box],
+                                   frame=frame, pet_name=(pet or {}).get("name")):
+                added += 1
+            job.update(done=i + 1)
+    return {"added": added, "batch_id": batch.id}
 
 
 def tag_items(job: Job, pet_id: int, items: list[dict]) -> dict:
@@ -94,23 +122,32 @@ def tag_items(job: Job, pet_id: int, items: list[dict]) -> dict:
     pet = db.get_pet(pet_id)
     if not pet:
         raise UserError("That pet no longer exists.")
-    person_id = ensure_person(pet)
     tagged = already = 0
     done_assets = []
     job.update(total=len(items), message=f"Tagging {pet['name']}…")
-    for i, it in enumerate(items):
-        job.check_cancel()
-        asset = client.get_asset(it["asset_id"])
-        if person_id in person_ids(asset):
-            already += 1
-        else:
-            det = features.detect(it["asset_id"])
-            tag_box(pet, it["asset_id"], det, _pick_box(det, it.get("box")), it.get("score"))
-            tagged += 1
-            done_assets.append(it["asset_id"])
-        job.update(done=i + 1)
-    apply_review_tag(done_assets)
-    return {"tagged": tagged, "already": already}
+    with audit.Batch("manual", f"Tagged {pet['name']} by hand") as batch:
+        person_id = ensure_person(pet)
+        for i, it in enumerate(items):
+            job.check_cancel()
+            asset = client.get_asset(it["asset_id"])
+            if person_id in person_ids(asset):
+                already += 1
+            else:
+                det = features.detect(it["asset_id"])
+                tag_box(pet, it["asset_id"], det, _pick_box(det, it.get("box")), it.get("score"))
+                tagged += 1
+                done_assets.append(it["asset_id"])
+            job.update(done=i + 1)
+        after_tagging(done_assets, {pet["id"]: done_assets})
+    return {"tagged": tagged, "already": already, "batch_id": batch.id}
+
+
+def after_tagging(asset_ids: list[str], by_pet: dict[int, list[str]]) -> None:
+    """Follow-up work once a run has tagged assets: review tag, then auto albums."""
+    from . import albums
+
+    apply_review_tag(asset_ids)
+    albums.after_tagging(by_pet)
 
 
 def resolve_low_conf(job: Job, ids: list[int], action: str, pet_id: int | None) -> dict:
@@ -121,19 +158,34 @@ def resolve_low_conf(job: Job, ids: list[int], action: str, pet_id: int | None) 
         raise UserError("Pick which pet this is.")
     job.update(total=len(rows), message="Saving review…")
     tagged_assets = []
-    for i, r in enumerate(rows):
-        job.check_cancel()
-        if action in ("pet", "negative"):
-            emb = features.embed_boxes(r["asset_id"], [r["box"]])[0]
+    label = f"Review: confirmed {pet['name']}" if action == "pet" else "Review: not a pet"
+    with audit.Batch("review", label) as batch:
+        for i, r in enumerate(rows):
+            job.check_cancel()
+            frame = r.get("frame")
             if action == "pet":
                 asset = client.get_asset(r["asset_id"])
                 if ensure_person(pet) not in person_ids(asset):
-                    tag_box(pet, r["asset_id"], features.detect(r["asset_id"]), r["box"], r["score"])
+                    tag_review_item(pet, r)
                     tagged_assets.append(r["asset_id"])
-                db.add_sample(pet["id"], "ref", r["asset_id"], r["box"], emb)
-            else:
-                db.add_sample(None, "neg", r["asset_id"], r["box"], emb)
-        db.delete_low_conf([r["id"]])
-        job.update(done=i + 1)
-    apply_review_tag(tagged_assets)
-    return {"resolved": len(rows)}
+                add_sample_recorded(pet["id"], "ref", r["asset_id"], r["box"], frame=frame, pet_name=pet["name"])
+            elif action == "negative":
+                add_sample_recorded(None, "neg", r["asset_id"], r["box"], frame=frame)
+            db.delete_low_conf([r["id"]])
+            job.update(done=i + 1)
+        if pet:
+            after_tagging(tagged_assets, {pet["id"]: tagged_assets})
+    return {"resolved": len(rows), "tagged": len(tagged_assets), "batch_id": batch.id}
+
+
+def tag_review_item(pet: dict, row: dict) -> None:
+    """Tag a confirmed low-confidence match. Videos get a face box only if the pet is in the preview."""
+    if row.get("media") == "video":
+        from . import video
+        from .ml.classifier import get_classifier
+
+        info = {"best": row["score"], "hits": row.get("hits") or 1, "frame": row.get("frame"), "t": None,
+                "box": row["box"]}
+        video.tag_video(pet, row["asset_id"], info, row.get("frames_total") or 1, get_classifier())
+        return
+    tag_box(pet, row["asset_id"], features.detect(row["asset_id"]), row["box"], row["score"])

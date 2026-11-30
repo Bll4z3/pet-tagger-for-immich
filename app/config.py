@@ -21,6 +21,17 @@ def _int(name: str, default: int) -> int:
     return int(_float(name, default))
 
 
+def _bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise SystemExit(f"Config error: {name}={raw!r} should be true or false")
+
+
 @dataclass(frozen=True)
 class Settings:
     immich_url: str = field(default_factory=lambda: os.getenv("IMMICH_URL", "http://immich-server:2283").rstrip("/"))
@@ -36,6 +47,23 @@ class Settings:
     clip_model: str = field(default_factory=lambda: os.getenv("CLIP_MODEL", "ViT-B-16"))
     clip_pretrained: str = field(default_factory=lambda: os.getenv("CLIP_PRETRAINED", "laion2b_s34b_b88k"))
     device: str = field(default_factory=lambda: os.getenv("DEVICE", "auto"))
+    # audit log / undo
+    audit_retention_days: int = field(default_factory=lambda: _int("AUDIT_RETENTION_DAYS", 0))
+    undo_adds_negative: bool = field(default_factory=lambda: _bool("UNDO_ADDS_NEGATIVE", True))
+    # auto albums
+    album_name_template: str = field(default_factory=lambda: os.getenv("ALBUM_NAME_TEMPLATE", "{name} 🐾"))
+    all_pets_album: bool = field(default_factory=lambda: _bool("ALL_PETS_ALBUM", False))
+    all_pets_album_name: str = field(default_factory=lambda: os.getenv("ALL_PETS_ALBUM_NAME", "All Pets 🐾"))
+    album_cover: bool = field(default_factory=lambda: _bool("ALBUM_COVER", False))
+    album_batch_size: int = field(default_factory=lambda: max(1, _int("ALBUM_BATCH_SIZE", 500)))
+    # video
+    include_videos: bool = field(default_factory=lambda: _bool("INCLUDE_VIDEOS", True))
+    video_frames: int = field(default_factory=lambda: min(32, max(1, _int("VIDEO_FRAMES", 8))))
+    video_max_duration_min: float = field(default_factory=lambda: _float("VIDEO_MAX_DURATION_MIN", 30))
+    video_min_hits: int = field(default_factory=lambda: max(1, _int("VIDEO_MIN_HITS", 2)))
+    video_workers: int = field(default_factory=lambda: max(1, _int("VIDEO_WORKERS", 1)))
+    video_max_mb: int = field(default_factory=lambda: _int("VIDEO_MAX_MB", 4096))
+    ffmpeg_path: str = field(default_factory=lambda: os.getenv("FFMPEG_PATH", "").strip())
 
     @property
     def browser_immich_url(self) -> str:
@@ -54,8 +82,18 @@ class Settings:
     def db_path(self) -> Path:
         return self.data_dir / "pet_tagger.db"
 
+    @property
+    def frames_dir(self) -> Path:
+        """Small JPEG frames sampled from videos (for review cards, hover previews and refs)."""
+        return self.data_dir / "frames"
+
+    @property
+    def tmp_dir(self) -> Path:
+        """Videos are streamed here, sampled, and deleted immediately."""
+        return self.data_dir / "tmp"
+
     def ensure_dirs(self) -> None:
-        for d in (self.data_dir, self.models_dir, self.crops_dir):
+        for d in (self.data_dir, self.models_dir, self.crops_dir, self.frames_dir, self.tmp_dir):
             d.mkdir(parents=True, exist_ok=True)
 
 

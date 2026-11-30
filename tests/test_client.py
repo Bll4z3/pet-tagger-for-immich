@@ -69,6 +69,8 @@ def test_missing_permission_message_uses_server_permission():
 
 def test_missing_permission_falls_back_to_documented_permission():
     def handler(req):
+        if req.method == "GET":  # create_face lists the asset's faces first
+            return httpx.Response(200, json=[])
         return httpx.Response(403, json={"message": "Forbidden"})
 
     with pytest.raises(ImmichPermissionError, match="missing permission face.create"):
@@ -123,7 +125,7 @@ def test_classifier_separates_pets():
         return v / np.linalg.norm(v, axis=1, keepdims=True)
 
     data = [(1, v) for v in sample(1, 15)] + [(2, v) for v in sample(2, 15)] + [(None, v) for v in sample(None, 30)]
-    clf = PetClassifier().fit([(p, v.astype(np.float32)) for p, v in data])
+    clf = PetClassifier().fit([("ref" if p else "neg", p, v.astype(np.float32)) for p, v in data])
     probs = clf.predict(np.vstack([sample(1, 5), sample(2, 5), sample(None, 5)]))
     assert clf.pet_ids == [1, 2]
     assert (probs[:5, 0] > 0.8).all() and (probs[5:10, 1] > 0.8).all()
@@ -137,7 +139,7 @@ def test_classifier_similarity_fallback_with_single_pet():
     base = rng.normal(size=512)
     refs = [(1, (base + rng.normal(scale=0.3, size=512))) for _ in range(5)]
     refs = [(p, (v / np.linalg.norm(v)).astype(np.float32)) for p, v in refs]
-    clf = PetClassifier().fit(refs)
+    clf = PetClassifier().fit([("ref", p, v) for p, v in refs])
     same = refs[0][1]
     other = rng.normal(size=512).astype(np.float32)
     other /= np.linalg.norm(other)

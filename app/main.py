@@ -42,6 +42,9 @@ def _warm_up() -> None:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init()
+    from .audit import prune
+
+    prune()
     log.info("Pet Tagger %s, data in %s", __version__, settings.data_dir)
     if not settings.immich_api_key:
         log.warning("IMMICH_API_KEY is not set")

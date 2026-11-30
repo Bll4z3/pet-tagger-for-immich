@@ -11,6 +11,7 @@ const S = {
   mid: { mode: "idle", items: [], meta: {} },
   selection: new Set(),
   watchers: {},          // job id -> callback(job)
+  history: { filters: {}, batches: [], open: {}, offset: 0, more: false },
   reviewQueue: [],
   reviewBusy: false,
   scanFromEditing: false,
@@ -56,10 +57,19 @@ async function api(method, path, body) {
   return data;
 }
 
-function toast(msg, kind = "") {
-  const el = h("div", { class: `toast ${kind}`, text: msg });
+function toast(msg, kind = "", action = null) {
+  const el = h("div", { class: `toast ${kind}`, role: "status" }, h("span", { text: msg }));
+  if (action) {
+    el.append(h("button", { class: "toast-act", onclick: () => { el.remove(); action.onClick(); } }, action.label));
+  }
   $("#toasts").append(el);
-  setTimeout(() => el.remove(), kind === "error" ? 8000 : 4000);
+  setTimeout(() => el.remove(), action ? (action.timeout || 30000) : kind === "error" ? 8000 : 4000);
+}
+
+/** Toast with a 30-second Undo for a finished batch (scan, bulk tag, refs…). */
+function undoToast(msg, batchId) {
+  if (!batchId) { toast(msg, "ok"); return; }
+  toast(msg, "ok", { label: "Undo", onClick: () => undoScope({ batch_id: batchId }) });
 }
 
 function store(key, val) {
@@ -74,7 +84,10 @@ function immichLink(assetId) {
   return `${base}/photos/${encodeURIComponent(assetId)}`;
 }
 function thumbUrl(assetId) { return `/api/assets/${encodeURIComponent(assetId)}/thumb?size=preview`; }
-function cropUrl(assetId, box) { return `/api/assets/${encodeURIComponent(assetId)}/crop?box=${box.join(",")}`; }
+function cropUrl(assetId, box, frame) {
+  const f = frame !== undefined && frame !== null ? `&frame=${frame}` : "";
+  return `/api/assets/${encodeURIComponent(assetId)}/crop?box=${box.join(",")}${f}`;
+}
 function currentPet() { return S.pets.find((p) => p.id === S.selectedPet) || null; }
 
 function isoToDmy(iso) {
@@ -193,6 +206,8 @@ function renderStatus(st) {
   $("#st-other").textContent = s.other || 0;
   $("#st-range").textContent = s.out_of_range || 0;
   $("#st-already").textContent = s.already || 0;
+  $("#st-videos").textContent = s.videos_checked ? `${s.videos_checked} · ${s.videos_tagged || 0} tagged` : "0";
+  if (s.video_error) $("#st-videos").title = s.video_error;
   const bits = [];
   if (s.finished) bits.push(`${s.mode === "poll" ? "Auto" : "Last"} scan ${fmtTime(s.finished)} · ${s.scanned || 0} photos`);
   if (s.errors) bits.push(`${s.errors} errors`);
@@ -256,6 +271,7 @@ function selectPet(id) {
   renderPets();
   renderRightTop();
   loadRefs();
+  loadAlbumRow();
   updateActionBar();
 }
 
@@ -264,13 +280,16 @@ function renderRightTop() {
   $("#pet-title").textContent = pet ? pet.name : "No pet selected";
   $("#find-refs").disabled = !pet;
   $("#clear-refs").disabled = !pet;
+  $("#recent-link").classList.toggle("hidden", !pet);
 }
 
 /* ---------------------------------------------------------------- right panel: refs & negatives */
 
 function thumb(sample, onRemove) {
-  return h("div", { class: "thumb" },
-    h("img", { loading: "lazy", alt: "", src: cropUrl(sample.asset_id, sample.box) }),
+  const isFrame = sample.frame !== null && sample.frame !== undefined;
+  return h("div", { class: "thumb", title: isFrame ? "Video frame" : "" },
+    h("img", { loading: "lazy", alt: "", src: cropUrl(sample.asset_id, sample.box, sample.frame) }),
+    isFrame ? h("span", { class: "vmark", "aria-label": "Video frame" }, "▶") : null,
     h("button", { class: "remove", title: "Remove", "aria-label": "Remove", onclick: onRemove }, "×"));
 }
 
@@ -329,6 +348,12 @@ function midTitle() {
     return n ? `${n} low confidence match${n === 1 ? "" : "es"}. Pick which pet each photo is, or "Not a pet".`
       : "Nothing to review. Low confidence matches from scans show up here.";
   }
+  if (mode === "history") {
+    const f = S.history.filters;
+    const pet = S.pets.find((p) => p.id === f.pet_id);
+    return pet ? `Changes for ${pet.name}. Undo a whole run, or one photo with its ×.`
+      : "Every change Pet Tagger made in Immich. Undo a whole run, or one photo with its ×.";
+  }
   return "Select a pet, then click Find references to see photos it may be missing.";
 }
 
@@ -344,21 +369,80 @@ function placeBox(card, img, box) {
   Object.assign(el.style, { left: `${x1}px`, top: `${y1}px`, width: `${Math.max(0, x2 - x1)}px`, height: `${Math.max(0, y2 - y1)}px` });
 }
 
+function fmtDuration(ms) {
+  if (!ms && ms !== 0) return "";
+  const s = Math.round(ms / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(sec).padStart(2, "0")}` : `${m}:${String(sec).padStart(2, "0")}`;
+}
+function frameUrl(assetId, i) { return `/api/assets/${encodeURIComponent(assetId)}/frames/${i}`; }
+
 function photoCard(item, { selectable, label }) {
-  const img = h("img", { class: "photo", loading: "lazy", alt: "", src: thumbUrl(item.asset_id), draggable: "false" });
-  const card = h("div", { class: "card" },
-    img,
-    item.box && item.animals !== 1 ? h("div", { class: "box" }) : null,
+  const isVideo = item.media === "video";
+  const hasFrame = isVideo && item.frame !== null && item.frame !== undefined;
+  const baseSrc = hasFrame ? frameUrl(item.asset_id, item.frame) : thumbUrl(item.asset_id);
+  const img = h("img", { class: "photo", loading: "lazy", alt: "", src: baseSrc, draggable: "false" });
+  const topLeft = h("div", { class: "tl" },
+    isVideo ? h("span", { class: "vbadge", title: "Video" }, `▶ ${fmtDuration(item.duration_ms)}`.trim()) : null,
     h("a", { class: "open-link", href: immichLink(item.asset_id), target: "_blank", rel: "noopener",
-      title: "Open in Immich", onclick: (e) => e.stopPropagation() }, "↗"),
+      title: isVideo ? "Open the video in Immich" : "Open in Immich", onclick: (e) => e.stopPropagation() }, "↗"));
+  const card = h("div", { class: `card${isVideo ? " video" : ""}` },
+    img,
+    item.box && (item.animals !== 1 || hasFrame) ? h("div", { class: "box" }) : null,
+    topLeft,
     h("div", { class: `badge ${badgeClass(item.score)}`, text: `${pct(item.score)}%` }),
+    isVideo && item.frames_total ? h("div", { class: "hits", text: item.hits !== null && item.hits !== undefined
+      ? `found in ${item.hits}/${item.frames_total} frames` : `${item.frames_total} frames` }) : null,
     label ? h("div", { class: "label", text: label }) : null,
     selectable ? h("div", { class: "check", text: "✓" }) : null);
   if (item.box) {
-    img.addEventListener("load", () => placeBox(card, img, item.box));
-    card._place = () => placeBox(card, img, item.box);
+    img.addEventListener("load", () => { if (!card._cycling) placeBox(card, img, item.box); });
+    card._place = () => { if (!card._cycling) placeBox(card, img, item.box); };
   }
+  if (isVideo && item.frame_ids && item.frame_ids.length > 1) attachFrameCycler(card, img, item, baseSrc);
   return card;
+}
+
+/** Hovering a video card cycles through its sampled frames; the frame where the pet was found is highlighted. */
+function attachFrameCycler(card, img, item, baseSrc) {
+  let timer = null, pos = 0, info = null;
+  const frames = item.frame_ids;
+  const box = card.querySelector(".box");
+  const useBtn = h("button", { class: "frame-ref", title: "Add the animal in this frame as a reference photo",
+    onclick: async (e) => {
+      e.stopPropagation();
+      const pet = currentPet();
+      if (!pet) { toast("Select a pet first", "error"); return; }
+      if (!info) { try { info = await api("GET", `/api/assets/${encodeURIComponent(item.asset_id)}/video`); } catch (_) { info = { frames: [] }; } }
+      const idx = card._frame ?? item.frame;
+      const fr = (info.frames || []).find((f) => f.i === idx);
+      const fbox = fr && fr.boxes && fr.boxes.length ? fr.boxes[0].box : (idx === item.frame ? item.box : null);
+      if (!fbox) { toast("No animal found in this frame", "error"); return; }
+      await startJob("POST", "/api/samples", { kind: "ref", pet_id: pet.id, items: [{ asset_id: item.asset_id, frame: idx, box: fbox }] },
+        (job) => { if (job.state === "done") undoToast(`Added a video frame as a ref for ${pet.name}`, job.result.batch_id); loadPets(); loadRefs(); });
+    } }, "Use this frame as ref");
+  card.append(useBtn);
+  const show = (i) => {
+    card._frame = i;
+    img.src = frameUrl(item.asset_id, i);
+    const best = i === item.frame;
+    card.classList.toggle("best-frame", best);
+    if (box) box.style.display = best ? "" : "none";
+  };
+  card.addEventListener("mouseenter", () => {
+    card._cycling = true;
+    pos = Math.max(0, frames.indexOf(item.frame));
+    show(frames[pos]);
+    timer = setInterval(() => { pos = (pos + 1) % frames.length; show(frames[pos]); }, 700);
+  });
+  card.addEventListener("mouseleave", () => {
+    clearInterval(timer);
+    card._cycling = false;
+    card._frame = item.frame;
+    card.classList.remove("best-frame");
+    if (box) box.style.display = "";
+    img.src = baseSrc;
+  });
 }
 
 function renderMid() {
@@ -366,7 +450,11 @@ function renderMid() {
   const grid = $("#grid");
   grid.replaceChildren();
   const { mode, items } = S.mid;
-  if (mode === "review") {
+  $("#history-view").classList.toggle("hidden", mode !== "history");
+  grid.classList.toggle("hidden", mode === "history");
+  if (mode === "history") {
+    renderHistory();
+  } else if (mode === "review") {
     items.forEach((it) => grid.append(reviewCard(it)));
   } else if (mode === "refs" || mode === "candidates") {
     items.forEach((it, i) => {
@@ -407,7 +495,7 @@ async function actAddRefs() {
   if (!pet || !S.selection.size) return;
   const items = takeSelection();
   await startJob("POST", "/api/samples", { kind: "ref", pet_id: pet.id, items }, (job) => {
-    if (job.state === "done") toast(`Added ${job.result.added} ref${job.result.added === 1 ? "" : "s"} to ${pet.name}`, "ok");
+    if (job.state === "done") undoToast(`Added ${job.result.added} ref${job.result.added === 1 ? "" : "s"} to ${pet.name}`, job.result.batch_id);
     loadPets(); loadRefs();
   });
 }
@@ -416,7 +504,7 @@ async function actNegatives() {
   if (!S.selection.size) return;
   const items = takeSelection();
   await startJob("POST", "/api/samples", { kind: "neg", items }, (job) => {
-    if (job.state === "done") toast(`Added ${job.result.added} to Not my pets`, "ok");
+    if (job.state === "done") undoToast(`Added ${job.result.added} to Not my pets`, job.result.batch_id);
     loadNegatives();
   });
 }
@@ -428,7 +516,7 @@ async function actTag() {
   await startJob("POST", "/api/tag", { pet_id: pet.id, items }, (job) => {
     if (job.state === "done") {
       const r = job.result;
-      toast(`Tagged ${r.tagged} photo${r.tagged === 1 ? "" : "s"} as ${pet.name}${r.already ? ` (${r.already} already tagged)` : ""}`, "ok");
+      undoToast(`Tagged ${r.tagged} photo${r.tagged === 1 ? "" : "s"} as ${pet.name}${r.already ? ` (${r.already} already tagged)` : ""}`, r.batch_id);
     }
     loadPets();
   });
@@ -558,14 +646,22 @@ function addPetModal() {
 
 function renameModal(pet) {
   const f = petForm(pet);
+  const renameAlbum = h("input", { type: "checkbox", checked: true });
+  if (pet.album_id) {
+    f.body.append(h("label", { class: "check-label field" }, renameAlbum, " Also rename its Immich album"));
+  }
   const submit = async () => {
     if (!f.name.value.trim()) { f.name.classList.add("invalid"); return false; }
     try {
-      await api("PATCH", `/api/pets/${pet.id}`, { name: f.name.value.trim(), description: f.desc.value.trim() });
+      const res = await api("PATCH", `/api/pets/${pet.id}`, { name: f.name.value.trim(), description: f.desc.value.trim(),
+        rename_album: !!pet.album_id && renameAlbum.checked });
+      if (res.album_renamed) toast(`Album renamed to “${res.album_renamed}”`, "ok");
       await loadPets();
       loadRefs();
+      loadAlbumRow();
       updateActionBar();
     } catch (e) { toast(e.message, "error"); return false; }
+    return undefined;
   };
   const close = modal({ title: `Edit ${pet.name}`, body: f.body, buttons: [
     { label: "Cancel", class: "btn-ghost" }, { label: "Save", class: "btn-primary", onclick: submit }] });
@@ -573,18 +669,28 @@ function renameModal(pet) {
 }
 
 function deleteModal(pet) {
+  const delAlbum = h("input", { type: "checkbox" });
   const del = (immich) => async () => {
     try {
-      await api("DELETE", `/api/pets/${pet.id}?immich=${immich}`);
-      toast(immich ? `Deleted ${pet.name} and its Immich person` : `Removed ${pet.name} from Pet Tagger`, "ok");
-      await loadPets(); loadRefs();
+      const album = !!pet.album_id && delAlbum.checked;
+      await api("DELETE", `/api/pets/${pet.id}?immich=${immich}&album=${album}`);
+      const bits = [immich ? `Deleted ${pet.name} and its Immich person` : `Removed ${pet.name} from Pet Tagger`];
+      if (album) bits.push("its album was deleted (photos kept)");
+      toast(bits.join("; "), "ok");
+      await loadPets(); loadRefs(); loadAlbumRow();
     } catch (e) { toast(e.message, "error"); return false; }
+    return undefined;
   };
+  const albumChoice = pet.album_id ? h("div", { class: "setting" },
+    h("div", { class: "setting-text" }, h("div", { text: "Album" }),
+      h("div", { class: "muted", text: "Keep the album, or delete it. Deleting an album never deletes its photos or videos." })),
+    h("label", { class: "check-label" }, delAlbum, " Delete album")) : null;
   modal({
     title: `Delete ${pet.name}?`,
     body: h("div", {},
       h("p", { text: "Delete from tool only: removes the pet and its reference photos from Pet Tagger. The person and its tags stay in Immich." }),
-      h("p", { text: "Also delete Immich person: removes the person from Immich too. Photos are never deleted; they just lose this tag." })),
+      h("p", { text: "Also delete Immich person: removes the person from Immich too. Photos are never deleted; they just lose this tag." }),
+      albumChoice),
     buttons: [
       { label: "Cancel", class: "btn-ghost" },
       { label: "Delete from tool only", class: "btn-outline", onclick: del(false) },
@@ -608,7 +714,7 @@ async function importModal() {
         close();
         await startJob("POST", "/api/import", { person_id: p.id }, async (job) => {
           if (job.state === "done") {
-            toast(`Imported ${job.result.name} with ${job.result.added} refs`, "ok");
+            undoToast(`Imported ${job.result.name} with ${job.result.added} refs`, job.result.batch_id);
             await loadPets();
             selectPet(job.result.pet_id);
           } else {
@@ -652,9 +758,357 @@ async function startScan() {
   await startJob("POST", "/api/scan", { scan_from: iso }, (job) => {
     if (job.state === "done" && job.result) {
       const r = job.result;
-      toast(`Scan finished: ${r.tagged} tagged, ${r.low_conf} low confidence`, "ok");
+      undoToast(`Scan finished: tagged ${r.tagged} photo${r.tagged === 1 ? "" : "s"}, ${r.low_conf} low confidence`, r.batch_id);
     }
     loadPets();
+    loadAlbumRow();
+  });
+}
+
+/* ---------------------------------------------------------------- history / undo */
+
+const SOURCE_ICON = { scan: "◎", poller: "⟳", manual: "✋", review: "✓", import: "↓", album_sync: "▣" };
+const SOURCE_NAME = { scan: "Scan", poller: "Auto-scan", manual: "Manual", review: "Review", import: "Import", album_sync: "Album sync" };
+const PAGE = 30;
+
+function plural(n, word) { return `${n} ${word}${n === 1 ? "" : "s"}`; }
+
+function summaryText(b) {
+  const s = b.summary || {};
+  const bits = [SOURCE_NAME[b.source] || b.source];
+  if (s.tagged) bits.push(`${s.tagged} tagged`);
+  if (s.pets > 1) bits.push(plural(s.pets, "pet"));
+  if (s.videos) bits.push(plural(s.videos, "video"));
+  if (s.album_added) bits.push(`${s.album_added} added to albums`);
+  if (s.refs) bits.push(plural(s.refs, "ref"));
+  if (s.negatives) bits.push(`${s.negatives} not-my-pet`);
+  if (s.people && !s.tagged) bits.push(plural(s.people, "new person"));
+  if (s.undone) bits.push(`${s.undone} undone`);
+  return bits.join(" · ");
+}
+
+function historyQuery(extra = {}) {
+  const f = { ...S.history.filters, ...extra };
+  const q = new URLSearchParams();
+  for (const [k, v] of Object.entries(f)) if (v !== undefined && v !== null && v !== "" && v !== false) q.set(k, v);
+  return q.toString();
+}
+
+async function openHistory(filters) {
+  S.history = { filters: { ...filters }, batches: [], open: {}, offset: 0, more: false, actions: {} };
+  setMid("history", [], {});
+  await loadHistory(false);
+}
+
+async function loadHistory(append) {
+  const offset = append ? S.history.offset : 0;
+  try {
+    const rows = await api("GET", `/api/history?${historyQuery({ limit: PAGE, offset })}`);
+    S.history.batches = append ? S.history.batches.concat(rows) : rows;
+    S.history.offset = offset + rows.length;
+    S.history.more = rows.length === PAGE;
+    if (!append) S.history.actions = {};
+  } catch (e) { toast(e.message, "error"); }
+  if (S.mid.mode === "history") renderHistory();
+}
+
+function historyFilters() {
+  const f = S.history.filters;
+  const pet = h("select", { class: "input", "aria-label": "Filter by pet" },
+    h("option", { value: "" }, "All pets"),
+    ...S.pets.map((p) => h("option", { value: p.id, selected: f.pet_id === p.id }, p.name)));
+  const src = h("select", { class: "input", "aria-label": "Filter by source" },
+    h("option", { value: "" }, "All sources"),
+    ...Object.entries(SOURCE_NAME).map(([k, v]) => h("option", { value: k, selected: f.source === k }, v)));
+  const from = h("input", { class: "input", type: "date", value: f.start || "", "aria-label": "From date" });
+  const to = h("input", { class: "input", type: "date", value: f.end || "", "aria-label": "To date" });
+  const undone = h("input", { type: "checkbox", checked: !!f.only_undone });
+  const apply = () => {
+    S.history.filters = {
+      pet_id: pet.value ? +pet.value : undefined, source: src.value || undefined,
+      start: from.value || undefined, end: to.value || undefined, only_undone: undone.checked || undefined,
+    };
+    $("#mid-title").textContent = midTitle();
+    loadHistory(false);
+  };
+  [pet, src, from, to, undone].forEach((el) => el.addEventListener("change", apply));
+  return h("div", { class: "filters" }, pet, src, from, h("span", { class: "muted small" }, "to"), to,
+    h("label", { class: "check-label" }, undone, "Only undone"),
+    h("span", { class: "spacer" }),
+    h("button", { class: "btn btn-danger-outline btn-small", onclick: undoRangeModal }, "Undo date range…"),
+    h("a", { class: "btn btn-ghost-outline btn-small", href: "/api/history/export.csv", download: "" }, "Export CSV"));
+}
+
+function renderHistory() {
+  const view = $("#history-view");
+  const list = h("div", { class: "batches" });
+  if (!S.history.batches.length) {
+    list.append(h("div", { class: "empty", text: "No changes yet. Every scan, tag and album change will show up here." }));
+  }
+  for (const b of S.history.batches) list.append(batchRow(b));
+  const children = [historyFilters(), list];
+  if (S.history.more) {
+    children.push(h("div", { class: "more-row" },
+      h("button", { class: "btn btn-ghost-outline", onclick: () => loadHistory(true) }, "Load older")));
+  }
+  view.replaceChildren(...children);
+}
+
+function batchRow(b) {
+  const open = !!S.history.open[b.id];
+  const when = new Date(b.started_at * 1000).toLocaleString(undefined,
+    { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  const scoped = S.history.filters.pet_id ? { batch_id: b.id, pet_id: S.history.filters.pet_id } : { batch_id: b.id };
+  let btn = null;
+  if (b.undoable > 0) {
+    btn = h("button", { class: "btn btn-danger-outline btn-small", onclick: () => undoScope(scoped) }, "Undo");
+  } else if (b.redoable > 0) {
+    btn = h("button", { class: "btn btn-ghost-outline btn-small", onclick: () => undoScope(scoped, true) }, "Redo");
+  }
+  const sub = h("div", { class: "batch-sub" }, summaryText(b));
+  if (b.errors) sub.append(" · ", h("span", { class: "err" }, `${b.errors} failed (retry with Undo/Redo)`));
+  const row = h("div", { class: `batch${open ? " open" : ""}${b.undoable === 0 && b.redoable > 0 ? " undone" : ""}` },
+    h("div", { class: "batch-head" },
+      h("div", { class: "batch-icon", title: SOURCE_NAME[b.source] }, SOURCE_ICON[b.source] || "•"),
+      h("div", { class: "batch-main" },
+        h("div", { class: "batch-title", text: `${b.label || SOURCE_NAME[b.source]} · ${when}` }), sub),
+      btn,
+      h("button", { class: "expand", "aria-label": open ? "Collapse" : "Expand", "aria-expanded": String(open),
+        onclick: () => toggleBatch(b.id) }, "›")));
+  if (open) {
+    const body = h("div", { class: "batch-body" });
+    const acts = S.history.actions[b.id];
+    if (!acts) body.append(h("div", { class: "muted small", text: "Loading…" }));
+    else body.append(h("div", { class: "mini-grid" }, ...acts.map(actionTile)));
+    row.append(body);
+  }
+  return row;
+}
+
+async function toggleBatch(id) {
+  S.history.open[id] = !S.history.open[id];
+  renderHistory();
+  if (S.history.open[id] && !S.history.actions[id]) {
+    const q = S.history.filters.pet_id ? `?pet_id=${S.history.filters.pet_id}` : "";
+    try { S.history.actions[id] = await api("GET", `/api/history/batches/${id}${q}`); } catch (e) { toast(e.message, "error"); S.history.actions[id] = []; }
+    renderHistory();
+  }
+}
+
+function actionLabel(a) {
+  const d = a.details || {};
+  const pet = a.pet_name || d.pet_name || "deleted pet";
+  switch (a.action_type) {
+    case "face_created": case "person_assigned": return pet;
+    case "tag_added": return d.pet_tag ? pet : `Tag “${d.tag_name || "tag"}”`;
+    case "album_added": return `Album “${d.album_name || "album"}”`;
+    case "ref_added": return `Ref · ${pet}`;
+    case "negative_added": return a.pet_id ? `Not ${pet}` : "Not my pet";
+    case "person_created": return `New person · ${pet}`;
+    default: return a.action_type;
+  }
+}
+
+function actionThumb(a) {
+  const d = a.details || {};
+  if (!a.asset_id) return h("div", { class: "avatar", style: "width:100%;height:100%;border-radius:0;font-size:28px" }, "👤");
+  const src = d.box ? cropUrl(a.asset_id, d.box, d.frame) : `/api/assets/${encodeURIComponent(a.asset_id)}/thumb?size=thumbnail`;
+  const img = h("img", { loading: "lazy", alt: "", src });
+  if (d.media !== "video") return img;
+  const hits = d.frames_total ? ` ${d.hits ?? "?"}/${d.frames_total}` : "";
+  return h("div", { style: "display:contents" }, img, h("span", { class: "vmark", title: "Video" }, `▶${hits}`));
+}
+
+function actionTile(a) {
+  const undone = !!a.undone_at;
+  const undoable = a.action_type !== "person_created" && !(a.details || {}).from_action;
+  const tile = h("div", { class: `mini${undone ? " undone" : ""}`, title: a.undo_error ? `Failed: ${a.undo_error}` : "" },
+    actionThumb(a),
+    h("div", { class: "mini-label", text: actionLabel(a) }));
+  if (a.confidence !== null && a.confidence !== undefined) {
+    tile.append(h("div", { class: `badge ${badgeClass(a.confidence)}`, text: `${pct(a.confidence)}%` }));
+  }
+  if (a.undo_error) tile.append(h("div", { class: "mini-state err", text: "failed" }));
+  else if (undone) tile.append(h("div", { class: "mini-state", text: "undone" }));
+  if (undoable) {
+    tile.append(h("button", { class: "mini-x", title: undone ? "Redo this change" : "Undo this change",
+      "aria-label": undone ? "Redo this change" : "Undo this change",
+      onclick: () => undoScope({ action_ids: [a.id] }, undone) }, undone ? "↻" : "×"));
+  }
+  if (a.asset_id) {
+    tile.style.cursor = "pointer";
+    tile.addEventListener("click", (e) => { if (!e.target.closest("button")) window.open(immichLink(a.asset_id), "_blank", "noopener"); });
+  }
+  return tile;
+}
+
+/** Undo (or redo) a scope: preview → confirm if > 25 changes (or a date range) → run as a job. */
+async function undoScope(scope, redo = false, forceConfirm = false) {
+  const path = redo ? "/api/history/redo" : "/api/history/undo";
+  let pv;
+  try { pv = await api("POST", path, { ...scope, dry_run: true }); } catch (e) { toast(e.message, "error"); return; }
+  if (!pv.count) { toast(`Nothing to ${redo ? "redo" : "undo"}`); return; }
+  const run = () => startJob("POST", path, scope, (job) => {
+    const r = job.result;
+    if (job.state === "done" && r) {
+      const verb = redo ? "Redid" : "Undid";
+      if (r.failed) {
+        toast(`${verb} ${r.done} of ${r.total}, ${r.failed} failed`, "error",
+          { label: "Retry", onClick: () => undoScope(scope, redo), timeout: 30000 });
+      } else {
+        toast(`${verb} ${plural(r.done, "change")}`, "ok");
+      }
+    }
+    refreshAfterUndo();
+  });
+  if (pv.confirm || forceConfirm) {
+    modal({
+      title: redo ? `Redo ${plural(pv.count, "change")}?` : `Undo ${plural(pv.count, "change")}?`,
+      body: h("div", {},
+        h("p", { text: redo ? "This will put these changes back in Immich:"
+          : "This will change Immich as follows (photos and videos themselves are never deleted):" }),
+        h("ul", { class: "confirm-list" }, ...pv.lines.map((l) => h("li", { text: l })))),
+      buttons: [{ label: "Cancel", class: "btn-ghost" },
+        { label: redo ? "Redo" : "Undo", class: redo ? "btn-primary" : "btn-danger", onclick: run }],
+    });
+  } else {
+    run();
+  }
+}
+
+function refreshAfterUndo() {
+  loadPets().then(loadRefs).catch(() => {});
+  loadNegatives().catch(() => {});
+  if (S.mid.mode === "history") {
+    const open = { ...S.history.open };
+    loadHistory(false).then(async () => {
+      S.history.open = open;
+      for (const id of Object.keys(open)) {
+        if (!open[id]) continue;
+        const q = S.history.filters.pet_id ? `?pet_id=${S.history.filters.pet_id}` : "";
+        try { S.history.actions[id] = await api("GET", `/api/history/batches/${id}${q}`); } catch (_) { /* ignore */ }
+      }
+      renderHistory();
+    });
+  }
+}
+
+function undoRangeModal() {
+  const f = S.history.filters;
+  const from = h("input", { class: "input", type: "date", value: f.start || "" });
+  const to = h("input", { class: "input", type: "date", value: f.end || "" });
+  const pet = S.pets.find((p) => p.id === f.pet_id);
+  modal({
+    title: "Undo everything in a date range",
+    body: h("div", {},
+      h("p", { text: pet ? `Undo every change for ${pet.name} made between these dates (inclusive).`
+        : "Undo every change Pet Tagger made between these dates (inclusive). You'll see exactly what will change first." }),
+      h("label", { class: "field" }, h("span", { text: "From" }), from),
+      h("label", { class: "field" }, h("span", { text: "To" }), to)),
+    buttons: [
+      { label: "Cancel", class: "btn-ghost" },
+      { label: "Review changes", class: "btn-danger", onclick: () => {
+        if (!from.value || !to.value || from.value > to.value) { toast("Pick a valid from and to date", "error"); return false; }
+        setTimeout(() => undoScope({ start: from.value, end: to.value, pet_id: f.pet_id }, false, true), 0);
+        return undefined;
+      } },
+    ],
+  });
+}
+
+/* ---------------------------------------------------------------- settings */
+
+function toggleRow(title, help, checked, onChange, extra = null) {
+  const input = h("input", { type: "checkbox", checked });
+  input.addEventListener("change", () => onChange(input.checked));
+  return h("div", { class: "setting" },
+    h("div", { class: "setting-text" }, h("div", { text: title }), help ? h("div", { class: "muted", text: help }) : null, extra),
+    h("label", { class: "toggle", "aria-label": title }, input, h("span", { class: "track" })));
+}
+
+async function settingsModal() {
+  let prefs;
+  try { prefs = await api("GET", "/api/prefs"); } catch (e) { toast(e.message, "error"); return; }
+  const save = async (changes) => {
+    try { prefs = await api("PATCH", "/api/prefs", changes); } catch (e) { toast(e.message, "error"); }
+  };
+  modal({ title: "Settings", wide: true, body: h("div", {}, ...settingsRows(prefs, save)),
+    buttons: [{ label: "Done", class: "btn-primary" }] });
+}
+
+function settingsRows(prefs, save) {
+  const allName = h("input", { class: "input", maxlength: "120", value: prefs.all_pets_album_name });
+  allName.addEventListener("change", () => { if (allName.value.trim()) save({ all_pets_album_name: allName.value.trim() }); });
+  return [
+    toggleRow("All pets album",
+      "Also keep one combined album with every pet's photos.",
+      prefs.all_pets_album, (v) => save({ all_pets_album: v }), allName),
+    toggleRow("Album cover",
+      "Set each pet's album cover to its highest-confidence photo.",
+      prefs.album_cover, (v) => save({ album_cover: v })),
+    toggleRow("Learn from undos",
+      "When you undo a tag, add that photo as “not this pet” so the model learns and won't tag it again.",
+      prefs.undo_adds_negative, (v) => save({ undo_adds_negative: v })),
+  ];
+}
+
+/* ---------------------------------------------------------------- auto albums */
+
+let albumReq = 0;
+async function loadAlbumRow() {
+  const row = $("#album-row");
+  const pet = currentPet();
+  if (!pet) { row.classList.add("hidden"); return; }
+  const req = ++albumReq;
+  let info;
+  try { info = await api("GET", `/api/pets/${pet.id}/album`); } catch (e) { info = { enabled: !!pet.album_enabled, name: pet.album_name || pet.name, error: e.message }; }
+  if (req !== albumReq || S.selectedPet !== pet.id) return;
+  S.album = info;
+  const toggle = h("input", { type: "checkbox", checked: info.enabled });
+  toggle.addEventListener("change", async () => {
+    try { await api("PATCH", `/api/pets/${pet.id}/album`, { enabled: toggle.checked }); } catch (e) { toast(e.message, "error"); }
+    await loadPets();
+    loadAlbumRow();
+  });
+  const nameEl = info.url
+    ? h("a", { class: "album-name", href: info.url, target: "_blank", rel: "noopener", title: "Open album in Immich" }, info.name)
+    : h("span", { class: "album-name muted", title: "The album is created the first time a photo is tagged" }, info.name);
+  const count = info.exists && info.count !== null && info.count !== undefined
+    ? h("span", { class: "album-count", text: plural(info.count, "item") })
+    : h("span", { class: "album-count", text: info.enabled ? "not created yet" : "off" });
+  row.replaceChildren(
+    h("span", { class: "album-icon", "aria-hidden": "true" }, "▣"),
+    nameEl,
+    h("button", { class: "icon-btn small", title: "Rename album", "aria-label": "Rename album", onclick: () => albumNameModal(pet, info) }, "✎"),
+    count,
+    h("span", { class: "spacer" }),
+    h("label", { class: "toggle", title: "Auto album", "aria-label": "Auto album" }, toggle, h("span", { class: "track" })),
+    h("button", { class: "btn btn-ghost-outline btn-small", disabled: !info.enabled, onclick: () => syncAlbum(pet) }, "Sync now"));
+  row.classList.remove("hidden");
+}
+
+function albumNameModal(pet, info) {
+  const input = h("input", { class: "input", maxlength: "120", value: info.name });
+  const save = async () => {
+    const name = input.value.trim();
+    if (!name) { input.classList.add("invalid"); return false; }
+    try { await api("PATCH", `/api/pets/${pet.id}/album`, { name }); } catch (e) { toast(e.message, "error"); return false; }
+    await loadPets(); loadAlbumRow();
+    return undefined;
+  };
+  const close = modal({ title: "Album name", body: h("div", {},
+    h("p", { text: info.exists ? "Renames the album in Immich too." : "Used when the album is created." }),
+    h("label", { class: "field" }, h("span", { text: "Name" }), input)),
+  buttons: [{ label: "Cancel", class: "btn-ghost" }, { label: "Save", class: "btn-primary", onclick: save }] });
+  input.addEventListener("keydown", async (e) => { if (e.key === "Enter" && (await save()) !== false) close(); });
+}
+
+function syncAlbum(pet) {
+  startJob("POST", `/api/pets/${pet.id}/album/sync`, undefined, (job) => {
+    if (job.state === "done" && job.result) {
+      undoToast(`Album “${job.result.album}”: added ${job.result.added}, already there ${job.result.already}`, job.result.batch_id);
+    }
+    loadAlbumRow();
   });
 }
 
@@ -667,6 +1121,9 @@ function wire() {
   $("#scan-stop").addEventListener("click", () => api("POST", "/api/jobs/stop"));
   $("#mid-stop").addEventListener("click", () => api("POST", "/api/jobs/stop"));
   $("#review-btn").addEventListener("click", openReview);
+  $("#history-btn").addEventListener("click", () => openHistory({}));
+  $("#recent-link").addEventListener("click", () => { const p = currentPet(); if (p) openHistory({ pet_id: p.id }); });
+  $("#settings-btn").addEventListener("click", settingsModal);
 
   const sf = $("#scan-from");
   sf.addEventListener("focus", () => { S.scanFromEditing = true; });
@@ -735,6 +1192,7 @@ async function init() {
   try { S.config = await api("GET", "/api/config"); } catch (_) { /* keep defaults */ }
   try { await loadPets(); } catch (e) { toast(e.message, "error"); }
   loadRefs().catch(() => {});
+  loadAlbumRow().catch(() => {});
   loadNegatives().catch(() => {});
   renderMid();
   pollStatus();

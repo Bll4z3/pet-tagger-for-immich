@@ -41,18 +41,25 @@ class PetClassifier:
     def has_pet(self, pet_id: int) -> bool:
         return pet_id in self.pet_ids
 
-    def fit(self, data: list[tuple[int | None, np.ndarray]]) -> "PetClassifier":
-        labels = np.array([-1 if p is None else p for p, _ in data])
-        X = np.stack([v for _, v in data]) if data else np.zeros((0, 512), np.float32)
-        self.pet_ids = sorted({int(p) for p in labels if p != -1})
+    def fit(self, data: list[tuple[str, int | None, np.ndarray]]) -> "PetClassifier":
+        """data: (kind, pet_id, embedding). For pet P the positives are P's refs; the negatives are
+        other pets' refs, global negatives (pet_id None) and P's own "not this pet" negatives.
+        Another pet's "not that pet" negatives are ignored for P (they might well be P)."""
+        kinds = np.array([k for k, _, _ in data])
+        pets = np.array([-1 if p is None else p for _, p, _ in data])
+        X = np.stack([v for _, _, v in data]) if data else np.zeros((0, 512), np.float32)
+        is_ref = kinds == "ref"
+        self.pet_ids = sorted({int(p) for p in pets[is_ref]})
         for pid in self.pet_ids:
-            y = (labels == pid).astype(int)
-            if y.sum() and (1 - y).sum():
+            pos = is_ref & (pets == pid)
+            neg = (is_ref & (pets != pid)) | ((kinds == "neg") & ((pets == -1) | (pets == pid)))
+            use = pos | neg
+            if pos.any() and neg.any():
                 m = LogisticRegression(C=LR_C, class_weight="balanced", max_iter=5000)
-                m.fit(X, y)
+                m.fit(X[use], pos[use].astype(int))
                 self._models[pid] = m
             else:
-                self._fallback[pid] = X[labels == pid]
+                self._fallback[pid] = X[pos]
         log.info("Trained classifier: %d pets (%d LR, %d similarity fallback), %d samples",
                  len(self.pet_ids), len(self._models), len(self._fallback), len(data))
         return self

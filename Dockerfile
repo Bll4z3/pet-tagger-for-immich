@@ -12,9 +12,10 @@ ENV PYTHONUNBUFFERED=1 \
     HF_HOME=/data/models/hf \
     TORCH_HOME=/data/models/torch
 
-# libgl1 + libglib2.0-0 are needed by OpenCV (pulled in by ultralytics); curl for the healthcheck
+# libgl1 + libglib2.0-0 are needed by OpenCV (pulled in by ultralytics); ffmpeg samples video
+# frames; curl for the healthcheck
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 curl \
+ && apt-get install -y --no-install-recommends libgl1 libglib2.0-0 ffmpeg curl \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

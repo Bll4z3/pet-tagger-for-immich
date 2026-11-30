@@ -12,7 +12,7 @@ from datetime import date, datetime, time, timezone
 
 import numpy as np
 
-from . import actions, db, features
+from . import actions, audit, db, features
 from .config import settings
 from .immich import ImmichAuthError, ImmichConnectionError, ImmichError, ImmichPermissionError, client, person_ids
 from .jobs import Job, UserError
@@ -54,10 +54,11 @@ def photo_date(asset: dict) -> date | None:
 def new_stats(mode: str) -> dict:
     return {"mode": mode, "tagged": 0, "low_conf": 0, "other": 0, "out_of_range": 0, "already": 0,
             "scanned": 0, "no_animals": 0, "errors": 0, "started": datetime.now(timezone.utc).isoformat(),
-            "finished": None, "state": "running"}
+            "finished": None, "state": "running",
+            "videos_total": 0, "videos_checked": 0, "videos_tagged": 0, "videos_low": 0, "photos_total": None}
 
 
-def process_asset(asset: dict, clf, pets: dict[int, dict], stats: dict, tagged_assets: list[str]) -> None:
+def process_asset(asset: dict, clf, pets: dict[int, dict], stats: dict, tagged: dict[int, list[str]]) -> None:
     asset_id = asset["id"]
     det, embs = features.analyze(asset_id)
     if not embs:
@@ -80,13 +81,16 @@ def process_asset(asset: dict, clf, pets: dict[int, dict], stats: dict, tagged_a
             stats["other"] += 1
             continue
         seen.add(pet_id)
+        if audit.is_blocked(asset_id, pet_id):
+            stats["other"] += 1  # you undid this tag before: never re-tag it
+            continue
         if (pet.get("person_id") and pet["person_id"] in existing) or db.is_tagged(asset_id, pet_id):
             stats["already"] += 1
             continue
         if score >= settings.threshold:
             actions.tag_box(pet, asset_id, det, box, score)
             stats["tagged"] += 1
-            tagged_assets.append(asset_id)
+            tagged.setdefault(pet_id, []).append(asset_id)
         else:
             db.add_low_conf(asset_id, box, pet_id, score)
             stats["low_conf"] += 1
@@ -118,11 +122,15 @@ def run_scan(job: Job, mode: str = "manual") -> dict:
 
     job.update(message="Counting photos…")
     total = client.count_assets(**query)
-    job.update(total=total, done=0, message="Scanning…")
+    job.update(total=total, done=0, message="Scanning photos…")
 
     stats = new_stats(mode)
-    tagged_assets: list[str] = []
+    stats["photos_total"] = total
+    tagged: dict[int, list[str]] = {}
     max_created = cursor
+    label = "Auto-scan of new uploads" if mode == "poll" else f"Scan from {scan_from:%d/%m/%Y}"
+    batch = audit.Batch("poller" if mode == "poll" else "scan", label)
+    batch.__enter__()
     try:
         for asset in client.iter_assets(**query, with_people=True):
             job.check_cancel()
@@ -135,7 +143,7 @@ def run_scan(job: Job, mode: str = "manual") -> dict:
                 stats["out_of_range"] += 1
             else:
                 try:
-                    process_asset(asset, clf, pets, stats, tagged_assets)
+                    process_asset(asset, clf, pets, stats, tagged)
                 except FATAL:
                     raise
                 except ImmichError as e:
@@ -144,17 +152,26 @@ def run_scan(job: Job, mode: str = "manual") -> dict:
                 except (OSError, ValueError) as e:  # unreadable image etc.
                     stats["errors"] += 1
                     log.warning("Asset %s: %s", asset.get("id"), e)
-            job.update(done=stats["scanned"],
-                       message=f"{stats['scanned']} photos · {stats['tagged']} tagged · {stats['low_conf']} low conf.")
+            job.update(done=stats["scanned"], message=_progress(stats))
             if stats["scanned"] % 10 == 0:
                 db.kv_set("last_scan", stats)
+        # Videos are slow: always after the photos.
+        if settings.include_videos and not job.cancelled:
+            created = _scan_videos(job, query, scan_from, clf, pets, stats, tagged)
+            if created and (max_created is None or created > max_created):
+                max_created = created
         stats["state"] = "cancelled" if job.cancelled else "done"
     except BaseException:
         stats["state"] = "cancelled" if job.cancelled else "error"
         raise
     finally:
-        actions.apply_review_tag(tagged_assets)
+        all_tagged = sorted({a for ids in tagged.values() for a in ids})
+        try:
+            actions.after_tagging(all_tagged, tagged)
+        finally:
+            batch.__exit__(None, None, None)
         stats["finished"] = datetime.now(timezone.utc).isoformat()
+        stats["batch_id"] = batch.id if all_tagged else None  # empty batches are deleted
         db.kv_set("last_scan", stats)
 
     # Only move the cursor after a complete pass, so nothing is ever skipped.
@@ -163,3 +180,95 @@ def run_scan(job: Job, mode: str = "manual") -> dict:
         if new_cursor and (cursor is None or new_cursor > cursor):
             db.kv_set("poll_cursor", new_cursor.isoformat())
     return stats
+
+
+def _progress(stats: dict) -> str:
+    photos = f"Photos {stats['scanned']}" + (f"/{stats['photos_total']}" if stats.get("photos_total") else "")
+    bits = [photos, f"{stats['tagged']} tagged", f"{stats['low_conf']} low conf."]
+    if stats.get("videos_total"):
+        bits.insert(1, f"Videos {stats['videos_checked']}/{stats['videos_total']}")
+    return " · ".join(bits)
+
+
+def process_video(asset: dict, extracted: dict, clf, pets: dict[int, dict], stats: dict,
+                  tagged: dict[int, list[str]]) -> None:
+    from . import video
+
+    asset_id = asset["id"]
+    result = video.analyze(extracted, clf)
+    stats["videos_checked"] += 1
+    existing = person_ids(asset)
+    for pet_id, info in sorted(result["pets"].items(), key=lambda kv: -kv[1]["best"]):
+        pet = pets.get(pet_id)
+        if pet is None:
+            continue
+        if audit.is_blocked(asset_id, pet_id):
+            stats["other"] += 1
+            continue
+        if (pet.get("person_id") and pet["person_id"] in existing) or db.is_tagged(asset_id, pet_id):
+            stats["already"] += 1
+            continue
+        verdict = video.decide(info, result["frames_total"])
+        if verdict == "tag":
+            video.tag_video(pet, asset_id, info, result["frames_total"], clf)
+            stats["tagged"] += 1
+            stats["videos_tagged"] += 1
+            tagged.setdefault(pet_id, []).append(asset_id)
+        elif verdict == "low":
+            db.add_low_conf(asset_id, info["box"] or [0, 0, 1, 1], pet_id, info["best"], frame=info["frame"],
+                            hits=info["hits"], frames_total=result["frames_total"], media="video")
+            stats["low_conf"] += 1
+            stats["videos_low"] += 1
+        else:
+            stats["other"] += 1
+
+
+def _scan_videos(job: Job, query: dict, scan_from, clf, pets, stats, tagged) -> datetime | None:
+    """Sample frames in VIDEO_WORKERS threads (download + ffmpeg), classify in this thread."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from . import video
+
+    try:
+        video.ffmpeg_exe()
+    except UserError as e:
+        log.warning("%s", e)
+        stats["video_error"] = str(e)
+        return None
+    max_created = None
+    todo = []
+    for asset in client.iter_assets(**query, media="VIDEO", with_people=True):
+        created = parse_ts(asset.get("createdAt"))
+        if created and (max_created is None or created > max_created):
+            max_created = created
+        pdate = photo_date(asset)
+        if pdate and pdate < scan_from:
+            stats["out_of_range"] += 1
+            continue
+        todo.append(asset)
+    stats["videos_total"] = len(todo)
+    job.update(message=_progress(stats))
+    if not todo:
+        return max_created
+    window = max(2, settings.video_workers * 2)
+    with ThreadPoolExecutor(max_workers=settings.video_workers, thread_name_prefix="video") as pool:
+        futures = [pool.submit(video.extract, a) for a in todo[:window]]
+        nxt = window
+        for i, asset in enumerate(todo):
+            job.check_cancel()
+            fut = futures[i]
+            try:
+                extracted = fut.result()
+                process_video(asset, extracted, clf, pets, stats, tagged)
+            except FATAL:
+                raise
+            except (ImmichError, OSError, ValueError, UserError) as e:
+                stats["errors"] += 1
+                log.warning("Video %s: %s", asset.get("id"), e)
+            finally:
+                if nxt < len(todo):
+                    futures.append(pool.submit(video.extract, todo[nxt]))
+                    nxt += 1
+            job.update(message=_progress(stats))
+            db.kv_set("last_scan", stats)
+    return max_created

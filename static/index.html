@@ -13,8 +13,11 @@
   <!-- LEFT SIDEBAR -->
   <aside class="col left">
     <header class="brand">
-      <div class="brand-title">Pet Tagger</div>
-      <div class="brand-sub">for Immich</div>
+      <div>
+        <div class="brand-title">Pet Tagger</div>
+        <div class="brand-sub">for Immich</div>
+      </div>
+      <button id="settings-btn" class="icon-btn gear" title="Settings" aria-label="Settings">⚙</button>
     </header>
 
     <div id="health" class="health hidden"></div>
@@ -44,10 +47,12 @@
       <div class="stat"><div class="stat-num" id="st-other">0</div><div class="stat-label">Other</div></div>
       <div class="stat"><div class="stat-num" id="st-range">0</div><div class="stat-label">Out of range</div></div>
       <div class="stat"><div class="stat-num" id="st-already">0</div><div class="stat-label">Already tagged</div></div>
+      <div class="stat"><div class="stat-num small-num" id="st-videos">0</div><div class="stat-label">Videos (checked · tagged)</div></div>
     </div>
     <div id="scan-meta" class="muted small scan-meta"></div>
 
     <button id="review-btn" class="btn btn-outline btn-block review-btn">Review 0 low confidence</button>
+    <button id="history-btn" class="btn btn-ghost-outline btn-block history-btn">↺ History</button>
   </aside>
 
   <!-- MIDDLE PANEL -->
@@ -63,6 +68,7 @@
       </div>
     </div>
     <div id="grid" class="grid"></div>
+    <div id="history-view" class="history-view hidden"></div>
     <div id="empty" class="empty hidden"></div>
 
     <div id="action-bar" class="action-bar hidden">
@@ -84,6 +90,10 @@
         <button id="find-refs" class="btn btn-primary">Find references</button>
         <button id="clear-refs" class="btn btn-danger-outline">Clear all</button>
       </div>
+    </div>
+    <div id="pet-meta" class="pet-meta">
+      <div id="album-row" class="album-row hidden"></div>
+      <button id="recent-link" class="link-btn hidden">Recent changes</button>
     </div>
     <div id="refs" class="thumbs"></div>
     <div id="refs-empty" class="muted small thumbs-empty hidden"></div>
