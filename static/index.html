@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pet Tagger for Immich</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='15' fill='%237c6cf0'/%3E%3Ctext x='16' y='22' font-size='16' text-anchor='middle' fill='white'%3E%F0%9F%90%BE%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+<div class="app">
+
+  <!-- LEFT SIDEBAR -->
+  <aside class="col left">
+    <header class="brand">
+      <div class="brand-title">Pet Tagger</div>
+      <div class="brand-sub">for Immich</div>
+    </header>
+
+    <div id="health" class="health hidden"></div>
+
+    <ul id="pet-list" class="pet-list"></ul>
+
+    <button id="add-pet" class="btn btn-primary btn-block">+ Add pet</button>
+    <button id="import-btn" class="btn btn-dashed btn-block">↓ Import from Immich</button>
+
+    <div class="section-label">Scan from</div>
+    <div class="scan-row">
+      <input id="scan-from" class="input" placeholder="dd/mm/yyyy" inputmode="numeric" maxlength="10" autocomplete="off">
+      <button id="scan-btn" class="btn">Scan</button>
+    </div>
+    <div id="scan-progress" class="progress-wrap hidden">
+      <div class="progress"><div class="bar"></div></div>
+      <div class="progress-row">
+        <span id="scan-progress-text" class="muted small"></span>
+        <button id="scan-stop" class="btn btn-small btn-danger-outline">Stop</button>
+      </div>
+    </div>
+
+    <div class="section-label">Scan result</div>
+    <div class="stats">
+      <div class="stat"><div class="stat-num green" id="st-tagged">0</div><div class="stat-label">Tagged</div></div>
+      <div class="stat"><div class="stat-num amber" id="st-low">0</div><div class="stat-label">Low conf.</div></div>
+      <div class="stat"><div class="stat-num" id="st-other">0</div><div class="stat-label">Other</div></div>
+      <div class="stat"><div class="stat-num" id="st-range">0</div><div class="stat-label">Out of range</div></div>
+      <div class="stat"><div class="stat-num" id="st-already">0</div><div class="stat-label">Already tagged</div></div>
+    </div>
+    <div id="scan-meta" class="muted small scan-meta"></div>
+
+    <button id="review-btn" class="btn btn-outline btn-block review-btn">Review 0 low confidence</button>
+  </aside>
+
+  <!-- MIDDLE PANEL -->
+  <main class="col middle">
+    <div class="mid-header">
+      <div id="mid-title" class="mid-title">Select a pet, then click Find references to see photos it may be missing.</div>
+      <div id="mid-progress" class="progress-wrap hidden">
+        <div class="progress"><div class="bar"></div></div>
+        <div class="progress-row">
+          <span id="mid-progress-text" class="muted small"></span>
+          <button id="mid-stop" class="btn btn-small btn-danger-outline">Stop</button>
+        </div>
+      </div>
+    </div>
+    <div id="grid" class="grid"></div>
+    <div id="empty" class="empty hidden"></div>
+
+    <div id="action-bar" class="action-bar hidden">
+      <span id="sel-count" class="sel-count"></span>
+      <div class="action-buttons">
+        <button id="act-clear" class="btn btn-ghost">Clear</button>
+        <button id="act-refs" class="btn btn-primary">Add as refs</button>
+        <button id="act-neg" class="btn btn-dark">Not my pet</button>
+        <button id="act-tag" class="btn btn-outline">Tag in Immich</button>
+      </div>
+    </div>
+  </main>
+
+  <!-- RIGHT PANEL -->
+  <aside class="col right">
+    <div class="right-top">
+      <div id="pet-title" class="pet-title">No pet selected</div>
+      <div class="right-actions">
+        <button id="find-refs" class="btn btn-primary">Find references</button>
+        <button id="clear-refs" class="btn btn-danger-outline">Clear all</button>
+      </div>
+    </div>
+    <div id="refs" class="thumbs"></div>
+    <div id="refs-empty" class="muted small thumbs-empty hidden"></div>
+
+    <hr class="divider">
+
+    <div class="neg-header">
+      <span class="section-label flush">Not my pets</span>
+      <div class="neg-actions">
+        <button id="find-cands" class="btn btn-dark">Find candidates</button>
+        <button id="clear-negs" class="btn btn-danger-outline">Clear all</button>
+        <span id="neg-count" class="count">0</span>
+      </div>
+    </div>
+    <div id="negs" class="thumbs"></div>
+    <div id="negs-empty" class="muted small thumbs-empty hidden">Animals that aren't yours (neighbours' cats, friends' dogs…). They teach the model what <em>not</em> to tag.</div>
+  </aside>
+</div>
+
+<div id="modal-root"></div>
+<div id="toasts" class="toasts"></div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

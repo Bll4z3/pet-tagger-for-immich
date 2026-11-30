@@ -1,0 +1,36 @@
+name: pet-tagger
+
+services:
+  pet-tagger:
+    build:
+      context: .
+      args:
+        TORCH_INDEX: ${TORCH_INDEX:-cpu}
+    image: pet-tagger-for-immich:latest
+    container_name: pet-tagger
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # The UI has no login: bind to localhost only. Don't change to 0.0.0.0 unless
+      # you put an authenticating reverse proxy in front of it.
+      - "127.0.0.1:2287:8000"
+    volumes:
+      - pet-tagger-data:/data
+    networks:
+      - immich
+    # --- NVIDIA GPU (optional): build with TORCH_INDEX=cu124 in .env and uncomment ---
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+
+networks:
+  immich:
+    external: true
+    name: ${IMMICH_NETWORK:-immich_default}
+
+volumes:
+  pet-tagger-data:
