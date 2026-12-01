@@ -1,0 +1,47 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! Please **don't paste your API key** anywhere in this form.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Pet Tagger version
+      description: Shown in the browser tab title / `docker compose images`, e.g. 1.1.0 or latest
+    validations:
+      required: true
+  - type: input
+    id: immich
+    attributes:
+      label: Immich version
+      placeholder: e.g. v3.4.2
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Host
+      options: [Windows (Docker Desktop), Linux, macOS, Unraid / Synology / other NAS, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: sidebar
+    attributes:
+      label: Message in the sidebar (if any)
+      description: e.g. "API key missing permission face.delete" or a spec mismatch
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: Output of `docker compose logs --tail 100 pet-tagger`
+      render: text

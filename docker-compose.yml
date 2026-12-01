@@ -1,12 +1,10 @@
 name: pet-tagger
 
+# Pulls the ready-made image from GitHub Container Registry; nothing to build.
+# To build from source instead (or for an NVIDIA GPU image), see docker-compose.build.yml.
 services:
   pet-tagger:
-    build:
-      context: .
-      args:
-        TORCH_INDEX: ${TORCH_INDEX:-cpu}
-    image: pet-tagger-for-immich:latest
+    image: ghcr.io/bll4z3/pet-tagger-for-immich:${PET_TAGGER_VERSION:-latest}
     container_name: pet-tagger
     restart: unless-stopped
     env_file: .env
@@ -18,7 +16,7 @@ services:
       - pet-tagger-data:/data
     networks:
       - immich
-    # --- NVIDIA GPU (optional): build with TORCH_INDEX=cu124 in .env and uncomment ---
+    # --- NVIDIA GPU (optional): build a CUDA image (see docker-compose.build.yml) and uncomment ---
     # deploy:
     #   resources:
     #     reservations:

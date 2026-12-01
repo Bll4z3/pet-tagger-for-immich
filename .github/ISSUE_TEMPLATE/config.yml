@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Setup help (read first)
+    url: https://github.com/Bll4z3/pet-tagger-for-immich#troubleshooting
+    about: Most setup problems (network, API key, permissions) are covered in the README.

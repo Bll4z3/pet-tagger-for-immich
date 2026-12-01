@@ -1,5 +1,9 @@
 # Pet Tagger for Immich
 
+[![Tests](https://github.com/Bll4z3/pet-tagger-for-immich/actions/workflows/tests.yml/badge.svg)](https://github.com/Bll4z3/pet-tagger-for-immich/actions/workflows/tests.yml)
+[![Docker image](https://github.com/Bll4z3/pet-tagger-for-immich/actions/workflows/docker.yml/badge.svg)](https://github.com/Bll4z3/pet-tagger-for-immich/pkgs/container/pet-tagger-for-immich)
+[![License: MIT](https://img.shields.io/badge/license-MIT-7c6cf0.svg)](LICENSE)
+
 Pet Tagger is a self-hosted app that recognises **your individual pets** in your
 [Immich](https://immich.app) library and tags them. Each pet becomes an Immich
 **person**, so your pets show up in Immich's **People** section next to the humans.
@@ -19,6 +23,41 @@ undo/redo** of every change, and **video support**.
 
 Pet Tagger never deletes or changes your photos or videos. It only adds face boxes,
 people, albums and optional tags, and every one of those changes can be undone.
+
+---
+
+## Quick start
+
+You need Immich running in Docker, and an Immich API key with the
+[permissions below](#immich-api-key-permissions). You don't need to clone this repo:
+the app ships as a ready-made Docker image.
+
+**Windows (PowerShell):**
+
+```powershell
+mkdir pet-tagger; cd pet-tagger
+Invoke-WebRequest https://raw.githubusercontent.com/Bll4z3/pet-tagger-for-immich/main/docker-compose.yml -OutFile docker-compose.yml
+Invoke-WebRequest https://raw.githubusercontent.com/Bll4z3/pet-tagger-for-immich/main/.env.example -OutFile .env
+notepad .env
+docker compose up -d
+```
+
+**Linux / macOS:**
+
+```bash
+mkdir pet-tagger && cd pet-tagger
+curl -fsSLO https://raw.githubusercontent.com/Bll4z3/pet-tagger-for-immich/main/docker-compose.yml
+curl -fsSL -o .env https://raw.githubusercontent.com/Bll4z3/pet-tagger-for-immich/main/.env.example
+nano .env
+docker compose up -d
+```
+
+In `.env`, set at least:
+- `IMMICH_API_KEY`
+- `IMMICH_EXTERNAL_URL`
+- `IMMICH_NETWORK`, if Immich's Docker network isn't called `immich_default`
+
+Then open <http://localhost:2287>. The detailed steps are below.
 
 ---
 
@@ -70,15 +109,25 @@ So if an Immich upgrade changes an endpoint, you'll see it straight away.
 
 **1. Create an API key** in Immich with the permissions above and copy it.
 
-**2. Open PowerShell in this folder and create your `.env`:**
+**2. Download the two files you need into a new folder and open `.env`:**
 
 ```powershell
-Copy-Item .env.example .env
+mkdir pet-tagger; cd pet-tagger
+```
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/Bll4z3/pet-tagger-for-immich/main/docker-compose.yml -OutFile docker-compose.yml
+```
+
+```powershell
+Invoke-WebRequest https://raw.githubusercontent.com/Bll4z3/pet-tagger-for-immich/main/.env.example -OutFile .env
 ```
 
 ```powershell
 notepad .env
 ```
+
+(If you cloned the repo instead, run `Copy-Item .env.example .env` in its folder.)
 
 Paste your key after `IMMICH_API_KEY=`. Set `IMMICH_EXTERNAL_URL` to the address
 you use for Immich in your browser, for example `http://localhost:2283`.
@@ -98,13 +147,16 @@ If yours is different, set `IMMICH_NETWORK=` in `.env`. To check that
 docker network inspect immich_default --format "{{range .Containers}}{{.Name}} {{end}}"
 ```
 
-**4. Build and start:**
+**4. Start it:**
 
 ```powershell
-docker compose up -d --build
+docker compose up -d
 ```
 
-The first build downloads PyTorch, which takes a few minutes. On first start the app
+This pulls the ready-made image from GitHub Container Registry (about 2 GB, once). To
+build it yourself instead, see [Building from source](#building-from-source).
+
+On first start the app
 downloads the YOLO and CLIP weights (about 650 MB) into the `pet-tagger-data`
 volume. Later starts reuse them. To watch progress:
 
@@ -117,16 +169,39 @@ docker compose logs -f pet-tagger
 ### Updating
 
 ```powershell
-docker compose up -d --build
+docker compose pull
 ```
 
-Your pets, refs and downloaded models live in the `pet-tagger-data` Docker volume
-and survive rebuilds.
+```powershell
+docker compose up -d
+```
+
+Your pets, refs, history and downloaded models live in the `pet-tagger-data` Docker
+volume and survive updates. To stay on one version, set `PET_TAGGER_VERSION=1.1.0` in
+`.env` (the default is `latest`).
+
+### Building from source
+
+Clone the repo and build the image locally with the build override:
+
+```powershell
+git clone https://github.com/Bll4z3/pet-tagger-for-immich.git
+```
+
+```powershell
+cd pet-tagger-for-immich; Copy-Item .env.example .env; notepad .env
+```
+
+```powershell
+docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build
+```
 
 ### NVIDIA GPU (optional)
 
-Set `TORCH_INDEX=cu124` in `.env`, uncomment the `deploy:` block in
-`docker-compose.yml`, then run `docker compose up -d --build`.
+The published image is CPU-only (that works fine). For a GPU build:
+1. Set `TORCH_INDEX=cu124` in `.env`.
+2. Uncomment the `deploy:` block in `docker-compose.yml`.
+3. Build from source as shown above.
 
 ---
 
@@ -267,7 +342,8 @@ frame as ref** turns a frame into a reference photo.
 
 ## Upgrading from 1.0
 
-Run `docker compose up -d --build` as usual. You never need to delete `/data`:
+Update as usual (`docker compose pull` then `docker compose up -d`, or rebuild if you
+build from source). You never need to delete `/data`:
 
 - On start, the database (`/data/pet_tagger.db`) is upgraded in place, one numbered step
   at a time.
@@ -334,8 +410,11 @@ stays inside the container: the browser loads images through Pet Tagger's own pr
 
 ## Development
 
-Run the tests inside the container. The contract test downloads Immich's official
-OpenAPI spec and checks every request the client makes against it:
+See [CONTRIBUTING.md](CONTRIBUTING.md) to run the tests without Docker. They also run
+automatically on every push and pull request.
+
+You can also run the tests inside the container. The contract test downloads Immich's
+official OpenAPI spec and checks every request the client makes against it:
 
 ```powershell
 docker compose run --rm pet-tagger python -m pytest -q
